@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { supabase } from "./supabase";
 import { ArrowLeft, ArrowUpRight, Search, ChevronRight, LayoutDashboard, Layers3, FileText, Download, Plus, Check, Menu, X } from "lucide-react";
 
 const industries = [
@@ -88,12 +89,37 @@ function App() {
   const [selectedModule, setSelectedModule] = useState("");
   const [search, setSearch] = useState("");
   const [mobileNav, setMobileNav] = useState(false);
-  const [drafts, setDrafts] = useState(() => {
-    try { return JSON.parse(localStorage.getItem(storageKey) || "{}"); } catch { return {}; }
-  });
+const [drafts, setDrafts] = useState({});
   const [saved, setSaved] = useState(false);
+const [session, setSession] = useState(null);
+const [authLoading, setAuthLoading] = useState(true);
+const [email, setEmail] = useState("");
+const [password, setPassword] = useState("");
+const [authError, setAuthError] = useState("");
 
-  useEffect(() => { localStorage.setItem(storageKey, JSON.stringify(drafts)); }, [drafts]);
+
+useEffect(() => {
+  let mounted = true;
+
+  supabase.auth.getSession().then(({ data: { session } }) => {
+    if (mounted) {
+      setSession(session);
+      setAuthLoading(false);
+    }
+  });
+
+  const { data: { subscription } } =
+    supabase.auth.onAuthStateChange((_event, session) => {
+      setSession(session);
+      setAuthLoading(false);
+    });
+
+  return () => {
+    mounted = false;
+    subscription.unsubscribe();
+  };
+}, []);
+
 
   const industry = industries.find(x => x.id === selectedIndustry);
   const category = categories.find(x => x.id === selectedCategory);
@@ -101,14 +127,61 @@ function App() {
   const draft = drafts[draftKey] || emptyDraft;
   const filteredIndustries = useMemo(() => industries.filter(x => x.name.toLowerCase().includes(search.toLowerCase())), [search]);
 
+  
+async function handleLogin(e) {
+  e.preventDefault();
+  setAuthError("");
+
+  const { error } = await supabase.auth.signInWithPassword({
+    email,
+    password
+  });
+
+  if (error) {
+    setAuthError(error.message);
+  }
+}
+
+async function handleLogout() {
+  await supabase.auth.signOut();
+  setSelectedIndustry(null);
+  setSelectedCategory(null);
+  setSelectedModule("");
+}
   function updateDraft(field, value) {
     setDrafts(prev => ({ ...prev, [draftKey]: { ...(prev[draftKey] || emptyDraft), [field]: value, updatedAt: new Date().toISOString() } }));
     setSaved(false);
   }
-  function saveDraft() {
-    setDrafts(prev => ({ ...prev, [draftKey]: { ...(prev[draftKey] || emptyDraft), updatedAt: new Date().toISOString() } }));
-    setSaved(true);
+
+async function saveDraft() {
+  setSaved(false);
+
+  const { error } = await supabase
+    .from("research_entries")
+    .upsert({
+      industry_id: selectedIndustry,
+      category_id: selectedCategory,
+      module: selectedModule,
+      research_question: draft.question,
+      findings: draft.findings,
+      sources: draft.sources,
+      follow_up: draft.nextSteps,
+      status: "draft",
+      created_by: session.user.id,
+      updated_at: new Date().toISOString()
+    }, {
+      onConflict: "industry_id,category_id,module"
+    });
+
+  if (error) {
+    console.error("Save failed:", error);
+    alert("Could not save research: " + error.message);
+    return;
   }
+
+  setSaved(true);
+}
+
   function exportResearch() {
     const payload = { exportedAt: new Date().toISOString(), drafts };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type:"application/json" });
@@ -121,6 +194,117 @@ function App() {
   function openCategory(id) { setSelectedCategory(id); setSelectedModule(categories.find(c => c.id === id).modules[0]); setSaved(false); }
 
   const currentPrompts = industry && category ? (promptByIndustry[industry.id][category.id] || []) : [];
+  
+  useEffect(() => {
+    if (!session || !selectedIndustry || !selectedCategory || !selectedModule) return;
+
+    let active = true;
+
+    async function loadResearch() {
+      const { data, error } = await supabase
+        .from("research_entries")
+        .select("*")
+        .eq("industry_id", selectedIndustry)
+        .eq("category_id", selectedCategory)
+        .eq("module", selectedModule)
+        .maybeSingle();
+
+      if (!active) return;
+
+      if (error) {
+        console.error("Could not load research:", error.message);
+        return;
+      }
+
+      if (data) {
+        setDrafts(prev => ({
+          ...prev,
+          [`${selectedIndustry}:${selectedCategory}:${selectedModule}`]: {
+            question: data.research_question || "",
+            findings: data.findings || "",
+            sources: typeof data.sources === "string"
+              ? data.sources
+              : JSON.stringify(data.sources || [], null, 2),
+            nextSteps: data.follow_up || "",
+            updatedAt: data.updated_at || ""
+          }
+        }));
+      }
+    }
+
+    loadResearch();
+
+    return () => {
+      active = false;
+    };
+  }, [session, selectedIndustry, selectedCategory, selectedModule]);
+
+  
+  if (authLoading) {
+    return <div style={{ padding: 40, fontFamily: "Arial" }}>Loading workspace...</div>;
+  }
+
+  if (!session) {
+    return (
+      <div style={{
+        minHeight: "100vh",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        background: "#f4f6f9",
+        fontFamily: "Arial, sans-serif"
+      }}>
+        <form onSubmit={handleLogin} style={{
+          width: "100%",
+          maxWidth: 400,
+          padding: 36,
+          background: "#fff",
+          borderRadius: 8,
+          boxShadow: "0 4px 24px rgba(0,0,0,0.06)"
+        }}>
+          <h1 style={{ color: "#163f70", marginTop: 0 }}>Market Intelligence</h1>
+          <p style={{ color: "#64748b", marginBottom: 28 }}>
+            Sign in to access the B2B research workspace.
+          </p>
+
+          <label style={{ display: "block", marginBottom: 8 }}>Email</label>
+          <input
+            type="email"
+            value={email}
+            onChange={e => setEmail(e.target.value)}
+            required
+            style={{ width: "100%", padding: 12, boxSizing: "border-box", marginBottom: 18 }}
+          />
+
+          <label style={{ display: "block", marginBottom: 8 }}>Password</label>
+          <input
+            type="password"
+            value={password}
+            onChange={e => setPassword(e.target.value)}
+            required
+            style={{ width: "100%", padding: 12, boxSizing: "border-box", marginBottom: 18 }}
+          />
+
+          {authError && (
+            <p style={{ color: "#b42318", fontSize: 14 }}>{authError}</p>
+          )}
+
+          <button type="submit" style={{
+            width: "100%",
+            padding: 13,
+            background: "#164e91",
+            color: "#fff",
+            border: 0,
+            borderRadius: 5,
+            cursor: "pointer"
+          }}>
+            Sign in
+          </button>
+        </form>
+      </div>
+    );
+  }
+
 
   return (
     <div className="app-shell">
@@ -148,7 +332,9 @@ function App() {
             <button className="mobile-menu icon-button" onClick={() => setMobileNav(true)} aria-label="Open menu"><Menu size={19}/></button>
             <div className="breadcrumb"><span onClick={goHome}>Workspace</span><ChevronRight size={14}/>{industry ? <><span onClick={() => setSelectedCategory(null)}>{industry.name}</span>{category && <><ChevronRight size={14}/><strong>{category.title}</strong></>}</> : <strong>Industry overview</strong>}</div>
           </div>
-          <div className="topbar-right"><span className="status-dot"></span><span>Prototype workspace</span><button className="export-button" onClick={exportResearch}><Download size={15}/> Export research</button></div>
+          <div className="topbar-right"><span className="status-dot"></span><span>Prototype workspace</span><button className="export-button" onClick={exportResearch}><Download size={15}/> Export research</button><button className="export-button" onClick={handleLogout}>
+  Sign out
+</button></div>
         </header>
 
         {!industry && (
